@@ -1,0 +1,286 @@
+{
+  "name": "jira-worktree",
+  "displayName": "Jira Worktree",
+  "description": "Click a Jira ticket → git worktree in a new VS Code window with Claude briefed on the ticket.",
+  "version": "0.15.0",
+  "publisher": "newzoo",
+  "icon": "media/icon.png",
+  "private": true,
+  "license": "SEE LICENSE IN LICENSE.txt",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "jiraWorktree",
+          "title": "Jira Worktree",
+          "icon": "media/bug.svg"
+        }
+      ]
+    },
+    "views": {
+      "jiraWorktree": [
+        {
+          "id": "jiraWorktree.tickets",
+          "name": "My Tickets"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "jiraWorktree.tickets",
+        "contents": "Connect your Atlassian account to list your tickets.\n[Set Credentials](command:jiraWorktree.setCredentials)\nYou need an API token from [id.atlassian.com](https://id.atlassian.com/manage-profile/security/api-tokens).",
+        "when": "jiraWorktree.needsAuth"
+      }
+    ],
+    "commands": [
+      {
+        "command": "jiraWorktree.refresh",
+        "title": "Refresh Tickets",
+        "icon": "$(refresh)",
+        "category": "Jira Worktree"
+      },
+      {
+        "command": "jiraWorktree.filterAssignee",
+        "title": "Filter by Assignee",
+        "icon": "$(person)",
+        "category": "Jira Worktree"
+      },
+      {
+        "command": "jiraWorktree.filterType",
+        "title": "Filter by Issue Type",
+        "icon": "$(filter)",
+        "category": "Jira Worktree"
+      },
+      {
+        "command": "jiraWorktree.filterLabel",
+        "title": "Filter by Label",
+        "icon": "$(tag)",
+        "category": "Jira Worktree"
+      },
+      {
+        "command": "jiraWorktree.clearFilters",
+        "title": "Clear All Filters",
+        "icon": "$(clear-all)",
+        "category": "Jira Worktree"
+      },
+      {
+        "command": "jiraWorktree.showInProgress",
+        "title": "Show All Open Statuses",
+        "icon": "$(eye-closed)",
+        "category": "Jira Worktree"
+      },
+      {
+        "command": "jiraWorktree.hideInProgress",
+        "title": "Show To Do Only",
+        "icon": "$(eye)",
+        "category": "Jira Worktree"
+      },
+      {
+        "command": "jiraWorktree.setCredentials",
+        "title": "Set Atlassian Credentials",
+        "category": "Jira Worktree"
+      },
+      {
+        "command": "jiraWorktree.spinUp",
+        "title": "Spin Up Worktree for Ticket…",
+        "category": "Jira Worktree"
+      },
+      {
+        "command": "jiraWorktree.done",
+        "title": "Complete (Remove Worktree)",
+        "icon": "$(check)",
+        "category": "Jira Worktree"
+      },
+      {
+        "command": "jiraWorktree.cancel",
+        "title": "Cancel (Remove Worktree, Revert Ticket)",
+        "icon": "$(x)",
+        "category": "Jira Worktree"
+      },
+      {
+        "command": "jiraWorktree.createPr",
+        "title": "Create PR from Worktree…",
+        "icon": "$(git-pull-request)",
+        "category": "Jira Worktree"
+      },
+      {
+        "command": "jiraWorktree.startClaude",
+        "title": "Start Claude on This Ticket",
+        "category": "Jira Worktree"
+      },
+      {
+        "command": "jiraWorktree.openTicket",
+        "title": "Open Ticket in Browser",
+        "icon": "$(link-external)",
+        "category": "Jira Worktree"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "jiraWorktree.filterAssignee",
+          "when": "view == jiraWorktree.tickets",
+          "group": "navigation@1"
+        },
+        {
+          "command": "jiraWorktree.filterType",
+          "when": "view == jiraWorktree.tickets",
+          "group": "navigation@2"
+        },
+        {
+          "command": "jiraWorktree.filterLabel",
+          "when": "view == jiraWorktree.tickets",
+          "group": "navigation@3"
+        },
+        {
+          "command": "jiraWorktree.clearFilters",
+          "when": "view == jiraWorktree.tickets && jiraWorktree.hasFilters",
+          "group": "navigation@4"
+        },
+        {
+          "command": "jiraWorktree.showInProgress",
+          "when": "view == jiraWorktree.tickets && !jiraWorktree.showInProgress",
+          "group": "navigation@5"
+        },
+        {
+          "command": "jiraWorktree.hideInProgress",
+          "when": "view == jiraWorktree.tickets && jiraWorktree.showInProgress",
+          "group": "navigation@5"
+        },
+        {
+          "command": "jiraWorktree.refresh",
+          "when": "view == jiraWorktree.tickets",
+          "group": "navigation@6"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "jiraWorktree.done",
+          "when": "view == jiraWorktree.tickets && viewItem == ticket-active",
+          "group": "inline@1"
+        },
+        {
+          "command": "jiraWorktree.cancel",
+          "when": "view == jiraWorktree.tickets && viewItem == ticket-active",
+          "group": "inline@2"
+        },
+        {
+          "command": "jiraWorktree.createPr",
+          "when": "view == jiraWorktree.tickets && viewItem == ticket-active",
+          "group": "inline@3"
+        },
+        {
+          "command": "jiraWorktree.openTicket",
+          "when": "view == jiraWorktree.tickets && viewItem =~ /^ticket/",
+          "group": "inline@4"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Jira Worktree",
+      "properties": {
+        "jiraWorktree.siteUrl": {
+          "type": "string",
+          "default": "https://newzoo.atlassian.net",
+          "description": "Atlassian site base URL."
+        },
+        "jiraWorktree.projects": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "Jira project keys to include, comma-separated (e.g. \"GPM\"). Empty = all projects."
+        },
+        "jiraWorktree.refreshInterval": {
+          "type": "number",
+          "default": 120,
+          "description": "Seconds between automatic ticket-list refreshes while the panel is visible (0 disables). The list also refreshes whenever the window regains focus."
+        },
+        "jiraWorktree.extraJql": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "Extra JQL clause AND-ed onto the generated query."
+        },
+        "jiraWorktree.seedCommand": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "markdownDescription": "Shell command run inside a fresh worktree after checkout. Env vars: `$MAIN_REPO`, `$WORKTREE`, `$TICKET`. Example (macOS APFS instant clone): `cp -Rc \"$MAIN_REPO/node_modules\" node_modules`"
+        },
+        "jiraWorktree.claudePrompt": {
+          "type": "string",
+          "default": "You are in a fresh git worktree dedicated to one Jira ticket. Read JIRA_TICKET.md for the full ticket (if it is missing, ask me for the ticket), investigate the codebase, and take a first stab at a fix. Verify your change before declaring it done.",
+          "scope": "resource",
+          "description": "Prompt used when starting Claude in a worktree window."
+        },
+        "jiraWorktree.useNativeUI": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Start Claude in the Claude Code extension's panel UI (falls back to the CLI in a terminal if the extension is missing)."
+        },
+        "jiraWorktree.autoStartClaude": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Automatically start Claude in the terminal when a worktree window first opens."
+        },
+        "jiraWorktree.claudeArgs": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "markdownDescription": "Extra CLI args for the `claude` launch, e.g. `--permission-mode acceptEdits` so first stabs don't wait for edit approvals."
+        },
+        "jiraWorktree.prTransition": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "markdownDescription": "After creating a PR, transition the Jira ticket to this **exact** status name. Leave empty for the built-in safeguard, which advances the ticket to whatever review column the project has (Code Review / Peer Review / Review, never QA Review) and does nothing if it is already there."
+        },
+        "jiraWorktree.removeWorktreeAfterPr": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "After Create PR succeeds, remove the worktree and close its window (the branch is kept). A worktree with uncommitted changes is always kept."
+        },
+        "jiraWorktree.doneTransition": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "markdownDescription": "On **Complete** (removing the worktree), transition the Jira ticket to this status (e.g. `Done`). Empty leaves the ticket's status alone."
+        },
+        "jiraWorktree.moveToInProgress": {
+          "type": "boolean",
+          "default": true,
+          "description": "Transition the ticket to In Progress when spinning up."
+        },
+        "jiraWorktree.assignToMe": {
+          "type": "boolean",
+          "default": true,
+          "description": "Assign the ticket to you when spinning up."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -w -p .",
+    "package": "vsce package --allow-missing-repository"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "1.90.0",
+    "@vscode/vsce": "^3.0.0",
+    "typescript": "^5.5.0"
+  }
+}

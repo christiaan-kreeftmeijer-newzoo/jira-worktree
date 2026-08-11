@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <defs>
+    <mask id="nz-knockout">
+      <rect width="24" height="24" fill="white"/>
+      <rect x="-1.5" y="-4" width="3" height="8" rx="1.5" fill="black" transform="translate(10.4 11.4) rotate(45)"/>
+      <rect x="-1.5" y="-4" width="3" height="8" rx="1.5" fill="black" transform="translate(13.6 14.8) rotate(45)"/>
+    </mask>
+  </defs>
+  <g mask="url(#nz-knockout)">
+    <ellipse cx="12" cy="13.5" rx="6.2" ry="7" fill="#1DB954"/>
+    <g stroke="#1DB954" stroke-width="1.7" stroke-linecap="round" fill="none">
+      <path d="M9.6 5 8.2 2.6M14.4 5 15.8 2.6"/>
+      <path d="M6.3 10.4 3.2 8.8M17.7 10.4 20.8 8.8"/>
+      <path d="M5.8 13.8 2.4 13.8M18.2 13.8 21.6 13.8"/>
+      <path d="M6.6 17 3.8 19.2M17.4 17 20.2 19.2"/>
+    </g>
+  </g>
+  <g fill="#1DB954" opacity="0.45">
+    <rect x="-1.5" y="-4" width="3" height="8" rx="1.5" transform="translate(10.4 11.4) rotate(45)"/>
+    <rect x="-1.5" y="-4" width="3" height="8" rx="1.5" transform="translate(13.6 14.8) rotate(45)"/>
+  </g>
+</svg>
