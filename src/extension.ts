@@ -273,16 +273,23 @@ async function spinUp(jira: JiraClient, panel: TicketPanel, item?: TicketRef) {
       }
 
       if (detail) {
+        // Asked before assignToMe below claims it, so an unassigned ticket counts
+        // as ours rather than as a colleague's.
+        const own = await ownershipOf(jira, detail.assigneeId, detail.assignee);
         // Skip tickets already in the In Progress category: "transition to In Progress"
         // has no valid target there, and the category fallback would silently promote
         // them to the next indeterminate status (Code Review).
         if (cfg.get('moveToInProgress', true) && detail.statusCategoryKey !== 'indeterminate') {
-          progress.report({ message: 'Jira: → In Progress…' });
-          try {
-            const to = await jira.transitionToInProgress(key!);
-            if (!to) warnings.push('no In Progress transition available');
-          } catch (e: any) {
-            warnings.push(`transition failed: ${e.message}`);
+          if (!own.mine) {
+            warnings.push(`status left at “${detail.status}” — ${own.note}`);
+          } else {
+            progress.report({ message: 'Jira: → In Progress…' });
+            try {
+              const to = await jira.transitionToInProgress(key!);
+              if (!to) warnings.push('no In Progress transition available');
+            } catch (e: any) {
+              warnings.push(`transition failed: ${e.message}`);
+            }
           }
         }
         // Only claim tickets nobody owns — spinning up a colleague's ticket must not steal it.
@@ -338,6 +345,41 @@ async function resolveWorktree(
   };
 }
 
+// Whether the automatic transitions may touch this ticket, and — when they may
+// not — the reason, phrased to drop into a sentence.
+type Ownership = { mine: boolean; note?: string };
+
+// Only your own tickets get moved. A ticket assigned to a colleague is theirs:
+// spin-up, Complete and Cancel open/remove the worktree as always but leave
+// their board row exactly where it was. Unassigned tickets stay fair game —
+// spin-up claims them. A question that can't be answered counts as "not mine";
+// quietly dragging someone else's ticket around is the worse failure.
+async function ownershipOf(
+  jira: JiraClient,
+  assigneeId?: string,
+  assigneeName?: string
+): Promise<Ownership> {
+  if (!assigneeId) return { mine: true };
+  try {
+    return assigneeId === (await jira.myAccountId())
+      ? { mine: true }
+      : { mine: false, note: `it is assigned to ${assigneeName ?? 'someone else'}` };
+  } catch (e: any) {
+    return { mine: false, note: `your Jira account could not be identified (${e.message})` };
+  }
+}
+
+// Same question from just a key: Complete and Cancel run against a worktree, not
+// a ticket that was fetched moments ago.
+async function ownership(jira: JiraClient, key: string): Promise<Ownership> {
+  try {
+    const assignee = await jira.getAssignee(key);
+    return ownershipOf(jira, assignee?.id, assignee?.name);
+  } catch (e: any) {
+    return { mine: false, note: `the ticket could not be read (${e.message})` };
+  }
+}
+
 async function transitionOrWarn(jira: JiraClient, key: string, statusName: string) {
   try {
     const to = await jira.transitionToStatus(key, statusName);
@@ -377,16 +419,25 @@ async function done(jira: JiraClient, panel: TicketPanel, item?: TicketRef) {
     .getConfiguration('jiraWorktree', vscode.Uri.file(t.root))
     .get<string>('doneTransition', '')
     .trim();
+  // Ask before the dialog, so what it promises is what actually happens — and
+  // only when there is a transition to promise, to save the round-trip.
+  const own = transition ? await ownership(jira, t.key) : undefined;
   const removed = await confirmRemove(
     t.key,
     t.root,
     t.repo,
-    transition
-      ? { detail: `The branch is kept — only the checkout is removed.\nThe ticket moves to “${transition}”.` }
+    own
+      ? {
+          detail: `The branch is kept — only the checkout is removed.\n${
+            own.mine
+              ? `The ticket moves to “${transition}”.`
+              : `The ticket's status is left alone — ${own.note}.`
+          }`,
+        }
       : {}
   );
   if (!removed) return;
-  if (transition) await transitionOrWarn(jira, t.key, transition);
+  if (transition && own?.mine) await transitionOrWarn(jira, t.key, transition);
   if (t.insideWorktree) vscode.commands.executeCommand('workbench.action.closeWindow');
   else panel.refresh();
 }
@@ -396,23 +447,34 @@ async function cancel(jira: JiraClient, panel: TicketPanel, item?: TicketRef) {
   const t = await resolveWorktree(item);
   if (!t) return;
   const target: string = t.state.previousStatus ?? 'To Do';
+  const own = await ownership(jira, t.key);
   const removed = await confirmRemove(t.key, t.root, t.repo, {
     message: `Cancel worktree for ${t.key}?`,
-    detail: `The branch is kept — only the checkout is removed.\nThe ticket goes back to “${target}”.`,
+    detail: `The branch is kept — only the checkout is removed.\n${
+      own.mine
+        ? `The ticket goes back to “${target}”.`
+        : `The ticket's status is left alone — ${own.note}.`
+    }`,
   });
   if (!removed) return;
-  try {
-    const current = await jira.getStatusName(t.key);
-    if (current.toLowerCase() !== target.toLowerCase()) {
-      const to = await jira.transitionToStatus(t.key, target, target === 'To Do' ? 'new' : undefined);
-      if (!to) {
-        vscode.window.showWarningMessage(
-          `${t.key}: no transition to “${target}” available — status stays “${current}”.`
+  if (own.mine) {
+    try {
+      const current = await jira.getStatusName(t.key);
+      if (current.toLowerCase() !== target.toLowerCase()) {
+        const to = await jira.transitionToStatus(
+          t.key,
+          target,
+          target === 'To Do' ? 'new' : undefined
         );
+        if (!to) {
+          vscode.window.showWarningMessage(
+            `${t.key}: no transition to “${target}” available — status stays “${current}”.`
+          );
+        }
       }
+    } catch (e: any) {
+      vscode.window.showWarningMessage(`${t.key}: could not revert status: ${e.message}`);
     }
-  } catch (e: any) {
-    vscode.window.showWarningMessage(`${t.key}: could not revert status: ${e.message}`);
   }
   if (t.insideWorktree) vscode.commands.executeCommand('workbench.action.closeWindow');
   else panel.refresh();

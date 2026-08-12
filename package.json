@@ -2,7 +2,7 @@
   "name": "jira-worktree",
   "displayName": "Jira Worktree",
   "description": "Click a Jira ticket → git worktree in a new VS Code window with Claude briefed on the ticket.",
-  "version": "0.21.0",
+  "version": "0.22.0",
   "publisher": "newzoo",
   "icon": "media/icon.png",
   "private": true,
@@ -262,12 +262,12 @@
           "type": "string",
           "default": "",
           "scope": "resource",
-          "markdownDescription": "On **Complete** (removing the worktree), transition the Jira ticket to this status (e.g. `Done`). Empty leaves the ticket's status alone."
+          "markdownDescription": "On **Complete** (removing the worktree), transition the Jira ticket to this status (e.g. `Done`). Empty leaves the ticket's status alone, as does a ticket assigned to someone else."
         },
         "jiraWorktree.moveToInProgress": {
           "type": "boolean",
           "default": true,
-          "description": "Transition the ticket to In Progress when spinning up."
+          "description": "Transition the ticket to In Progress when spinning up. Tickets assigned to someone else are never transitioned."
         },
         "jiraWorktree.assignToMe": {
           "type": "boolean",

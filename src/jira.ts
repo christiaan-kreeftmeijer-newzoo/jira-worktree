@@ -21,6 +21,7 @@ export interface TicketDetail extends TicketSummary {
   description: string;
   reporter?: string;
   assignee?: string;
+  assigneeId?: string;
   created?: string;
   updated?: string;
   labels: string[];
@@ -32,6 +33,8 @@ const SECRET_EMAIL = 'jiraWorktree.email';
 const SECRET_TOKEN = 'jiraWorktree.token';
 
 export class JiraClient {
+  private me?: Promise<string>;
+
   constructor(private secrets: vscode.SecretStorage) {}
 
   get siteUrl(): string {
@@ -60,7 +63,21 @@ export class JiraClient {
     if (!token) return false;
     await this.secrets.store(SECRET_EMAIL, email.trim());
     await this.secrets.store(SECRET_TOKEN, token.trim());
+    this.me = undefined; // different credentials, different "me"
     return true;
+  }
+
+  // Who these credentials belong to — the account every "is this mine?" check is
+  // measured against. Cached for the session; a failed lookup is not, so a blip
+  // while offline doesn't poison it.
+  async myAccountId(): Promise<string> {
+    return (this.me ??= this.request('GET', '/rest/api/2/myself').then(
+      (m: any) => m.accountId,
+      (e: any) => {
+        this.me = undefined;
+        throw e;
+      }
+    ));
   }
 
   private async authHeader(): Promise<string> {
@@ -278,6 +295,7 @@ export class JiraClient {
       description: typeof f.description === 'string' ? f.description : '',
       reporter: f.reporter?.displayName,
       assignee: f.assignee?.displayName,
+      assigneeId: f.assignee?.accountId,
       created: f.created,
       updated: f.updated,
       labels: f.labels ?? [],
@@ -287,8 +305,18 @@ export class JiraClient {
   }
 
   async assignToMe(key: string): Promise<void> {
-    const me = await this.request('GET', '/rest/api/2/myself');
-    await this.request('PUT', `/rest/api/2/issue/${key}/assignee`, { accountId: me.accountId });
+    await this.request('PUT', `/rest/api/2/issue/${key}/assignee`, {
+      accountId: await this.myAccountId(),
+    });
+  }
+
+  // Who owns the ticket right now — undefined when nobody does. Deliberately a
+  // fresh read: Complete/Cancel act on a worktree that may have been sitting
+  // around for days, and the sidebar's copy of the assignee can be that stale.
+  async getAssignee(key: string): Promise<PersonRef | undefined> {
+    const i = await this.request('GET', `/rest/api/2/issue/${key}?fields=assignee`);
+    const a = i.fields?.assignee;
+    return a ? { id: a.accountId, name: a.displayName ?? a.accountId } : undefined;
   }
 
   async getStatusName(key: string): Promise<string> {
