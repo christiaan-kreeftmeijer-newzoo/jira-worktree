@@ -280,7 +280,7 @@ async function spinUp(jira: JiraClient, panel: TicketPanel, item?: TicketRef) {
         // has no valid target there, and the category fallback would silently promote
         // them to the next indeterminate status (Code Review).
         if (cfg.get('moveToInProgress', true) && detail.statusCategoryKey !== 'indeterminate') {
-          if (!own.mine) {
+          if (!own.allowed) {
             warnings.push(`status left at “${detail.status}” — ${own.note}`);
           } else {
             progress.report({ message: 'Jira: → In Progress…' });
@@ -345,9 +345,9 @@ async function resolveWorktree(
   };
 }
 
-// Whether the automatic transitions may touch this ticket, and — when they may
-// not — the reason, phrased to drop into a sentence.
-type Ownership = { mine: boolean; note?: string };
+// Whether an automatic transition may touch this ticket, and — when it may not —
+// the reason, phrased to drop into a sentence.
+type Verdict = { allowed: boolean; note?: string };
 
 // Only your own tickets get moved. A ticket assigned to a colleague is theirs:
 // spin-up, Complete and Cancel open/remove the worktree as always but leave
@@ -358,26 +358,56 @@ async function ownershipOf(
   jira: JiraClient,
   assigneeId?: string,
   assigneeName?: string
-): Promise<Ownership> {
-  if (!assigneeId) return { mine: true };
+): Promise<Verdict> {
+  if (!assigneeId) return { allowed: true };
   try {
     return assigneeId === (await jira.myAccountId())
-      ? { mine: true }
-      : { mine: false, note: `it is assigned to ${assigneeName ?? 'someone else'}` };
+      ? { allowed: true }
+      : { allowed: false, note: `it is assigned to ${assigneeName ?? 'someone else'}` };
   } catch (e: any) {
-    return { mine: false, note: `your Jira account could not be identified (${e.message})` };
+    return { allowed: false, note: `your Jira account could not be identified (${e.message})` };
   }
 }
 
 // Same question from just a key: Complete and Cancel run against a worktree, not
 // a ticket that was fetched moments ago.
-async function ownership(jira: JiraClient, key: string): Promise<Ownership> {
+async function ownership(jira: JiraClient, key: string): Promise<Verdict> {
   try {
     const assignee = await jira.getAssignee(key);
     return ownershipOf(jira, assignee?.id, assignee?.name);
   } catch (e: any) {
-    return { mine: false, note: `the ticket could not be read (${e.message})` };
+    return { allowed: false, note: `the ticket could not be read (${e.message})` };
   }
+}
+
+// Cancel undoes the status change spin-up made, so it only applies while that
+// change is still fresh. A ticket that has sat In Progress since yesterday has a
+// status of its own by now — dragging it back to To Do would be losing work, not
+// tidying up — and this is also what stops Cancel from stepping on a status
+// someone moved on days ago.
+const REVERT_WINDOW_MS = 60 * 60 * 1000;
+
+async function mayRevert(jira: JiraClient, key: string): Promise<Verdict> {
+  const own = await ownership(jira, key);
+  if (!own.allowed) return own;
+  try {
+    const at = await jira.statusChangedAt(key);
+    if (at === undefined) return { allowed: false, note: 'its status has never changed' };
+    const age = Date.now() - at;
+    return age < REVERT_WINDOW_MS
+      ? { allowed: true }
+      : { allowed: false, note: `its status last changed ${ago(age)} ago, not within the hour` };
+  } catch (e: any) {
+    return { allowed: false, note: `its history could not be read (${e.message})` };
+  }
+}
+
+function ago(ms: number): string {
+  const mins = Math.round(ms / 60_000);
+  if (mins < 120) return `${mins} minute${mins === 1 ? '' : 's'}`;
+  const hours = Math.round(mins / 60);
+  if (hours < 48) return `${hours} hours`;
+  return `${Math.round(hours / 24)} days`;
 }
 
 async function transitionOrWarn(jira: JiraClient, key: string, statusName: string) {
@@ -429,7 +459,7 @@ async function done(jira: JiraClient, panel: TicketPanel, item?: TicketRef) {
     own
       ? {
           detail: `The branch is kept — only the checkout is removed.\n${
-            own.mine
+            own.allowed
               ? `The ticket moves to “${transition}”.`
               : `The ticket's status is left alone — ${own.note}.`
           }`,
@@ -437,7 +467,7 @@ async function done(jira: JiraClient, panel: TicketPanel, item?: TicketRef) {
       : {}
   );
   if (!removed) return;
-  if (transition && own?.mine) await transitionOrWarn(jira, t.key, transition);
+  if (transition && own?.allowed) await transitionOrWarn(jira, t.key, transition);
   if (t.insideWorktree) vscode.commands.executeCommand('workbench.action.closeWindow');
   else panel.refresh();
 }
@@ -447,17 +477,17 @@ async function cancel(jira: JiraClient, panel: TicketPanel, item?: TicketRef) {
   const t = await resolveWorktree(item);
   if (!t) return;
   const target: string = t.state.previousStatus ?? 'To Do';
-  const own = await ownership(jira, t.key);
+  const revert = await mayRevert(jira, t.key);
   const removed = await confirmRemove(t.key, t.root, t.repo, {
     message: `Cancel worktree for ${t.key}?`,
     detail: `The branch is kept — only the checkout is removed.\n${
-      own.mine
+      revert.allowed
         ? `The ticket goes back to “${target}”.`
-        : `The ticket's status is left alone — ${own.note}.`
+        : `The ticket's status is left alone — ${revert.note}.`
     }`,
   });
   if (!removed) return;
-  if (own.mine) {
+  if (revert.allowed) {
     try {
       const current = await jira.getStatusName(t.key);
       if (current.toLowerCase() !== target.toLowerCase()) {

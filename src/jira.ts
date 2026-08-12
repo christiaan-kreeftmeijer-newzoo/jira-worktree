@@ -324,6 +324,24 @@ export class JiraClient {
     return i.fields?.status?.name ?? '?';
   }
 
+  // When the status last changed, in epoch ms — undefined when it never has.
+  // `expand=changelog` hands back the newest entries first, but the newest is
+  // picked rather than the first: the standalone /changelog endpoint documents
+  // the opposite order, and this answer shouldn't rest on which one is right.
+  // A log long enough to be truncated can then only read as older than it is,
+  // which is the harmless direction — the caller leaves the status alone.
+  async statusChangedAt(key: string): Promise<number | undefined> {
+    const data = await this.request(
+      'GET',
+      `/rest/api/2/issue/${key}?expand=changelog&fields=status`
+    );
+    const times: number[] = (data?.changelog?.histories ?? [])
+      .filter((h: any) => (h.items ?? []).some((i: any) => (i.field ?? i.fieldId) === 'status'))
+      .map((h: any) => Date.parse(h.created ?? ''))
+      .filter((t: number) => !Number.isNaN(t));
+    return times.length ? Math.max(...times) : undefined;
+  }
+
   // Exact status-name match; optional category fallback (e.g. 'new' for To Do-like).
   async transitionToStatus(
     key: string,
