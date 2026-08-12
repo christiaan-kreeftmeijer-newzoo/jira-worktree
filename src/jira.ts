@@ -7,7 +7,6 @@ export interface TicketSummary {
   // 'new' (To Do-like), 'indeterminate' (In Progress-like) or 'done'.
   statusCategoryKey?: string;
   assigned: boolean;
-  priority?: string;
   type?: string;
   labels?: string[];
   assigneeName?: string;
@@ -92,29 +91,120 @@ export class JiraClient {
   }
 
   // Mine (any type) + unassigned bugs; buckets are split client-side. `allOpen`
-  // widens past To Do to every not-Done status, so the tree can fold them into
+  // widens past To Do to every not-Done status, so the list can fold them into
   // per-status folders (Code Review, Blocked, …) instead of just two categories.
   // With a people filter, "mine" becomes "theirs" — unassigned bugs always stay in.
-  async searchTickets(allOpen: boolean, people: PersonRef[] = []): Promise<TicketSummary[]> {
+  //
+  // The two buckets are fetched separately on purpose. As one OR-ed query they
+  // shared a single 100-row page, and unassigned bugs — hundreds of them, across
+  // every project when `projects` is unset — filled it before the tail of the
+  // assigned list was reached, so those tickets silently vanished.
+  async searchTickets(
+    allOpen: boolean,
+    people: PersonRef[] = []
+  ): Promise<{ tickets: TicketSummary[]; truncated: boolean; triageTotal?: number }> {
+    const who = people.length
+      ? `assignee IN (${people.map((p) => `"${p.id}"`).join(', ')})`
+      : 'assignee = currentUser()';
+    const status = allOpen ? 'statusCategory != Done' : 'statusCategory = "To Do"';
+    const triageClauses = ['assignee IS EMPTY', 'issuetype = Bug', status];
+    const [mine, triage, triageTotal] = await Promise.all([
+      this.searchPage([who, status]),
+      this.searchPage(triageClauses),
+      // Counting is a separate, cheap call — the page itself can't report how
+      // many rows it left behind.
+      this.countMatching(triageClauses),
+    ]);
+    // A key can only land in one bucket (assigned vs empty), so concatenating is
+    // enough — but dedupe anyway, in case a ticket is reassigned mid-flight.
+    const seen = new Set<string>();
+    const tickets = [...mine.tickets, ...triage.tickets].filter((t) =>
+      seen.has(t.key) ? false : seen.add(t.key)
+    );
+    return { tickets, truncated: mine.truncated || triage.truncated, triageTotal };
+  }
+
+  // Index-based count, no issues fetched. Approximate by design, so it can lag a
+  // ticket that just moved — and best-effort: a failure leaves the badge bare
+  // rather than breaking the list.
+  private async countMatching(
+    clauses: string[],
+    opts: { scopeless?: boolean } = {}
+  ): Promise<number | undefined> {
+    const jql = this.buildJql(clauses, opts);
+    try {
+      const data = await this.request('POST', '/rest/api/3/search/approximate-count', { jql });
+      if (typeof data?.count === 'number') return data.count;
+    } catch {
+      /* fall through to the legacy total */
+    }
+    try {
+      // Legacy search still reports `total`, and maxResults=0 fetches no issues.
+      const data = await this.request(
+        'GET',
+        `/rest/api/2/search?maxResults=0&jql=${encodeURIComponent(jql)}`
+      );
+      return typeof data?.total === 'number' ? data.total : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  // Filtering the fetched page can only ever find what the page happened to
+  // hold, so the search box asks Jira itself: no assignee, status or type clause
+  // narrows this — every term has to hit, and a key-shaped query hits by key.
+  // `prefixes` lets a bare "3901" resolve to GPM-3901.
+  async searchText(
+    query: string,
+    prefixes: string[] = []
+  ): Promise<{ tickets: TicketSummary[]; truncated: boolean }> {
+    // Lucene reserves these inside `~` matches, and "[BSI]" is a normal thing to
+    // type, so they are stripped rather than escaped.
+    const clean = (s: string) => s.replace(/["\\+\-&|!(){}\[\]^~*?:]/g, ' ').trim();
+    const terms = query.split(/\s+/).map(clean).filter(Boolean).slice(0, 6);
+    const keyed = /^([A-Za-z][A-Za-z0-9_]*)-(\d+)$/.exec(query.trim());
+    const bare = /^\d+$/.test(query.trim()) ? query.trim() : undefined;
+    const keys = keyed
+      ? [`${keyed[1].toUpperCase()}-${keyed[2]}`]
+      : bare
+        ? prefixes.map((p) => `${p}-${bare}`)
+        : [];
+    const any = [
+      ...(keys.length ? [`key IN (${keys.join(', ')})`] : []),
+      // AND-ed so "bsi chart" narrows; `text` covers summary, description and
+      // comments, which is why a match here skips the local text filter.
+      ...(terms.length ? [`(${terms.map((t) => `text ~ "${t}"`).join(' AND ')})`] : []),
+    ];
+    if (!any.length) return { tickets: [], truncated: false };
+    return this.searchPage([`(${any.join(' OR ')})`], { scopeless: true });
+  }
+
+  private buildJql(clauses: string[], opts: { scopeless?: boolean } = {}): string {
     const cfg = vscode.workspace.getConfiguration(
       'jiraWorktree',
       vscode.workspace.workspaceFolders?.[0]?.uri
     );
     const projects = cfg.get<string>('projects', '').trim();
     const extra = cfg.get<string>('extraJql', '').trim();
-    const who = people.length
-      ? `assignee IN (${people.map((p) => `"${p.id}"`).join(', ')})`
-      : 'assignee = currentUser()';
-    const parts = [
-      `(${who} OR (assignee IS EMPTY AND issuetype = Bug))`,
-      allOpen ? 'statusCategory != Done' : 'statusCategory = "To Do"',
-    ];
+    const parts = [...clauses];
     if (projects) parts.unshift(`project IN (${projects})`);
-    if (extra) parts.push(`(${extra})`);
-    const jql = parts.join(' AND ') + ' ORDER BY priority DESC, updated DESC';
+    // A search keeps the project scope but drops extraJql: that clause exists to
+    // shape the everyday list, not to hide tickets from someone looking for one.
+    if (extra && !opts.scopeless) parts.push(`(${extra})`);
+    return parts.join(' AND ');
+  }
 
-    const fields = ['summary', 'status', 'priority', 'issuetype', 'assignee', 'labels'];
+  private async searchPage(
+    clauses: string[],
+    opts: { scopeless?: boolean } = {}
+  ): Promise<{ tickets: TicketSummary[]; truncated: boolean }> {
+    // Newest first: if a page ever does get cut, losing the stalest rows hurts
+    // least. Folders sort themselves by key afterwards.
+    const jql = this.buildJql(clauses, opts) + ' ORDER BY updated DESC';
+
+    const fields = ['summary', 'status', 'issuetype', 'assignee', 'labels'];
     let issues: any[];
+    let truncated = false;
     try {
       const data = await this.request('POST', '/rest/api/3/search/jql', {
         jql,
@@ -122,6 +212,7 @@ export class JiraClient {
         fields,
       });
       issues = data.issues ?? [];
+      truncated = !!data.nextPageToken || data.isLast === false;
     } catch (e: any) {
       // Fall back to the legacy search endpoint on older/self-hosted sites only.
       if (!/→ (404|410)/.test(String(e.message))) throw e;
@@ -130,18 +221,21 @@ export class JiraClient {
         `/rest/api/2/search?maxResults=100&fields=${fields.join(',')}&jql=${encodeURIComponent(jql)}`
       );
       issues = data.issues ?? [];
+      truncated = typeof data.total === 'number' && data.total > issues.length;
     }
-    return issues.map((i: any) => ({
-      key: i.key,
-      summary: i.fields?.summary ?? '',
-      status: i.fields?.status?.name ?? '?',
-      statusCategoryKey: i.fields?.status?.statusCategory?.key,
-      assigned: !!i.fields?.assignee,
-      priority: i.fields?.priority?.name,
-      type: i.fields?.issuetype?.name,
-      labels: i.fields?.labels ?? [],
-      assigneeName: i.fields?.assignee?.displayName,
-    }));
+    return {
+      truncated,
+      tickets: issues.map((i: any) => ({
+        key: i.key,
+        summary: i.fields?.summary ?? '',
+        status: i.fields?.status?.name ?? '?',
+        statusCategoryKey: i.fields?.status?.statusCategory?.key,
+        assigned: !!i.fields?.assignee,
+        type: i.fields?.issuetype?.name,
+        labels: i.fields?.labels ?? [],
+        assigneeName: i.fields?.assignee?.displayName,
+      })),
+    };
   }
 
   async assignableUsers(): Promise<PersonRef[]> {
@@ -166,7 +260,7 @@ export class JiraClient {
   async getIssue(key: string): Promise<TicketDetail> {
     const i = await this.request(
       'GET',
-      `/rest/api/2/issue/${key}?fields=summary,description,status,priority,issuetype,reporter,assignee,created,updated,labels,comment`
+      `/rest/api/2/issue/${key}?fields=summary,description,status,issuetype,reporter,assignee,created,updated,labels,comment`
     );
     const f = i.fields ?? {};
     const comments = (f.comment?.comments ?? []).slice(-5).map((c: any) => ({
@@ -180,7 +274,6 @@ export class JiraClient {
       status: f.status?.name ?? '?',
       statusCategoryKey: f.status?.statusCategory?.key,
       assigned: !!f.assignee,
-      priority: f.priority?.name,
       type: f.issuetype?.name,
       description: typeof f.description === 'string' ? f.description : '',
       reporter: f.reporter?.displayName,
@@ -272,7 +365,7 @@ export function briefMarkdown(t: TicketDetail): string {
   return `# ${t.key}: ${t.summary}
 
 - **Link:** ${t.url}
-- **Type / Status / Priority:** ${t.type ?? '?'} / ${t.status} / ${t.priority ?? '?'}
+- **Type / Status:** ${t.type ?? '?'} / ${t.status}
 - **Reporter:** ${t.reporter ?? '?'}
 - **Labels:** ${t.labels.join(', ') || '—'}
 - **Created / Updated:** ${(t.created ?? '').slice(0, 10)} / ${(t.updated ?? '').slice(0, 10)}

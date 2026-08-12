@@ -2,7 +2,7 @@
   "name": "jira-worktree",
   "displayName": "Jira Worktree",
   "description": "Click a Jira ticket → git worktree in a new VS Code window with Claude briefed on the ticket.",
-  "version": "0.15.0",
+  "version": "0.21.0",
   "publisher": "newzoo",
   "icon": "media/icon.png",
   "private": true,
@@ -31,22 +31,22 @@
       "jiraWorktree": [
         {
           "id": "jiraWorktree.tickets",
-          "name": "My Tickets"
+          "name": "My Tickets",
+          "type": "webview"
         }
       ]
     },
-    "viewsWelcome": [
-      {
-        "view": "jiraWorktree.tickets",
-        "contents": "Connect your Atlassian account to list your tickets.\n[Set Credentials](command:jiraWorktree.setCredentials)\nYou need an API token from [id.atlassian.com](https://id.atlassian.com/manage-profile/security/api-tokens).",
-        "when": "jiraWorktree.needsAuth"
-      }
-    ],
     "commands": [
       {
         "command": "jiraWorktree.refresh",
         "title": "Refresh Tickets",
         "icon": "$(refresh)",
+        "category": "Jira Worktree"
+      },
+      {
+        "command": "jiraWorktree.search",
+        "title": "Search Tickets",
+        "icon": "$(search)",
         "category": "Jira Worktree"
       },
       {
@@ -163,26 +163,31 @@
           "group": "navigation@6"
         }
       ],
-      "view/item/context": [
+      "webview/context": [
         {
           "command": "jiraWorktree.done",
-          "when": "view == jiraWorktree.tickets && viewItem == ticket-active",
+          "when": "webviewId == jiraWorktree.tickets && webviewSection == ticket-active",
           "group": "inline@1"
         },
         {
           "command": "jiraWorktree.cancel",
-          "when": "view == jiraWorktree.tickets && viewItem == ticket-active",
+          "when": "webviewId == jiraWorktree.tickets && webviewSection == ticket-active",
           "group": "inline@2"
         },
         {
           "command": "jiraWorktree.createPr",
-          "when": "view == jiraWorktree.tickets && viewItem == ticket-active",
+          "when": "webviewId == jiraWorktree.tickets && webviewSection == ticket-active",
           "group": "inline@3"
         },
         {
           "command": "jiraWorktree.openTicket",
-          "when": "view == jiraWorktree.tickets && viewItem =~ /^ticket/",
+          "when": "webviewId == jiraWorktree.tickets && webviewSection =~ /^ticket/",
           "group": "inline@4"
+        },
+        {
+          "command": "jiraWorktree.spinUp",
+          "when": "webviewId == jiraWorktree.tickets && webviewSection == ticket",
+          "group": "inline@5"
         }
       ]
     },
@@ -282,5 +287,8 @@
     "@types/vscode": "1.90.0",
     "@vscode/vsce": "^3.0.0",
     "typescript": "^5.5.0"
+  },
+  "dependencies": {
+    "@vscode/codicons": "0.0.46-24"
   }
 }

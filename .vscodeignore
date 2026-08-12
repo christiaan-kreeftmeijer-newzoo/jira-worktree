@@ -1,5 +1,8 @@
 src/**
 node_modules/**
+# The webview loads real codicons, so that one font has to ship.
+!node_modules/@vscode/codicons/dist/codicon.css
+!node_modules/@vscode/codicons/dist/codicon.ttf
 tsconfig.json
 .gitignore
 *.vsix

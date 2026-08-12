@@ -2,7 +2,8 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import { JiraClient, PersonRef, briefMarkdown } from './jira';
-import { Filters, GroupItem, TicketItem, TicketTree, workspaceRepos } from './tree';
+import { Filters, TicketRef, TicketStore, workspaceRepos } from './model';
+import { TicketPanel } from './panel';
 import * as wt from './worktree';
 import { addLabels, createPullRequest, originRepo, repoLabels } from './github';
 
@@ -28,48 +29,63 @@ export function activate(context: vscode.ExtensionContext) {
   });
 
   const collapsedGroups = () => context.globalState.get<string[]>(COLLAPSED_GROUPS, []);
-  const tree = new TicketTree(
-    jira,
-    () => context.globalState.get<boolean>(SHOW_IN_PROGRESS, true),
-    getFilters,
-    (id) => collapsedGroups().includes(id)
-  );
-  const view = vscode.window.createTreeView('jiraWorktree.tickets', { treeDataProvider: tree });
-  context.subscriptions.push(view);
-
-  // Polling rebuilds every folder, so remember which ones the user folded away.
-  const rememberFold = (element: vscode.TreeItem, collapsed: boolean) => {
-    if (!(element instanceof GroupItem) || !element.id) return;
-    const ids = new Set(collapsedGroups());
-    if (collapsed) ids.add(element.id);
-    else ids.delete(element.id);
-    context.globalState.update(COLLAPSED_GROUPS, [...ids]);
-  };
-  context.subscriptions.push(
-    view.onDidCollapseElement((e) => rememberFold(e.element, true)),
-    view.onDidExpandElement((e) => rememberFold(e.element, false))
-  );
-
-  const updateFilterUI = () => {
+  // The picker filters only decide what the summary line says; the panel reads
+  // them straight from globalState.
+  const filterSummary = (): string | undefined => {
     const f = getFilters();
     const bits: string[] = [];
     if (f.people.length) bits.push(`assignee: ${f.people.map((p) => p.name).join(', ')}`);
     if (f.types.length) bits.push(`type: ${f.types.join(', ')}`);
     // " + " rather than ", " because labels are AND-ed, unlike the other filters.
     if (f.labels.length) bits.push(`label: ${f.labels.join(' + ')}`);
-    view.message = bits.length ? `Filters — ${bits.join(' · ')}` : undefined;
-    vscode.commands.executeCommand('setContext', 'jiraWorktree.hasFilters', bits.length > 0);
+    return bits.length ? `Filters — ${bits.join(' · ')}` : undefined;
+  };
+
+  // Annotated because the two reference each other: the store reads the panel's
+  // search box, the panel renders the store.
+  const store: TicketStore = new TicketStore(
+    jira,
+    () => context.globalState.get<boolean>(SHOW_IN_PROGRESS, true),
+    getFilters,
+    (): string => panel.currentQuery()
+  );
+  const panel: TicketPanel = new TicketPanel(
+    store,
+    context.extensionUri,
+    collapsedGroups,
+    // Folds are rebuilt on every render, so they have to be remembered here or
+    // the list springs back open on the next poll.
+    (id, collapsed) => {
+      const ids = new Set(collapsedGroups());
+      collapsed ? ids.add(id) : ids.delete(id);
+      context.globalState.update(COLLAPSED_GROUPS, [...ids]);
+    },
+    filterSummary,
+    () => updateFilterUI()
+  );
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(TicketPanel.viewId, panel, {
+      webviewOptions: { retainContextWhenHidden: true },
+    })
+  );
+
+  const updateFilterUI = () => {
+    vscode.commands.executeCommand(
+      'setContext',
+      'jiraWorktree.hasFilters',
+      !!filterSummary() || !!panel.currentQuery()
+    );
   };
   updateFilterUI();
 
   const applyFilter = async (key: string, value: unknown) => {
     await context.globalState.update(key, value);
     updateFilterUI();
-    tree.refresh();
+    panel.refresh();
   };
 
   const pickMany = async (kind: 'types' | 'labels') => {
-    const available = kind === 'types' ? tree.availableTypes() : tree.availableLabels();
+    const available = kind === 'types' ? store.availableTypes() : store.availableLabels();
     const current = getFilters()[kind];
     const fallback = kind === 'types' ? ['Bug', 'Task', 'Story', 'Epic', 'Sub-task'] : [];
     const options = [...new Set([...(available.length ? available : fallback), ...current])].sort();
@@ -111,7 +127,7 @@ export function activate(context: vscode.ExtensionContext) {
   const setShowInProgress = async (value: boolean) => {
     await context.globalState.update(SHOW_IN_PROGRESS, value);
     vscode.commands.executeCommand('setContext', 'jiraWorktree.showInProgress', value);
-    tree.refresh();
+    panel.refresh();
   };
   vscode.commands.executeCommand(
     'setContext',
@@ -128,13 +144,13 @@ export function activate(context: vscode.ExtensionContext) {
     const secs = vscode.workspace.getConfiguration('jiraWorktree').get<number>('refreshInterval', 120);
     if (secs > 0) {
       pollTimer = setInterval(() => {
-        if (view.visible) tree.refresh();
+        if (panel.visible) panel.refresh();
       }, Math.max(30, secs) * 1000);
     }
   };
   setupPolling();
   const refreshIfStale = () => {
-    if (Date.now() - tree.lastFetched > 30_000) tree.refresh();
+    if (Date.now() - store.lastFetched > 30_000) panel.refresh();
   };
   context.subscriptions.push(
     { dispose: () => pollTimer && clearInterval(pollTimer) },
@@ -143,13 +159,10 @@ export function activate(context: vscode.ExtensionContext) {
     }),
     vscode.window.onDidChangeWindowState((s) => {
       if (s.focused) refreshIfStale();
-    }),
-    view.onDidChangeVisibility((e) => {
-      if (e.visible) refreshIfStale();
     })
   );
 
-  register(context, 'jiraWorktree.refresh', () => tree.refresh());
+  register(context, 'jiraWorktree.refresh', () => panel.refresh());
   register(context, 'jiraWorktree.filterType', () => pickMany('types'));
   register(context, 'jiraWorktree.filterLabel', () => pickMany('labels'));
   register(context, 'jiraWorktree.filterAssignee', () => pickPeople());
@@ -157,20 +170,22 @@ export function activate(context: vscode.ExtensionContext) {
     await context.globalState.update('filterTypes', []);
     await context.globalState.update('filterLabels', []);
     await context.globalState.update('filterPeople', []);
+    panel.clearQuery();
     updateFilterUI();
-    tree.refresh();
+    panel.refresh();
   });
+  register(context, 'jiraWorktree.search', () => panel.focusSearch());
   register(context, 'jiraWorktree.showInProgress', () => setShowInProgress(true));
   register(context, 'jiraWorktree.hideInProgress', () => setShowInProgress(false));
   register(context, 'jiraWorktree.setCredentials', async () => {
-    if (await jira.promptCredentials()) tree.refresh();
+    if (await jira.promptCredentials()) panel.refresh();
   });
-  register(context, 'jiraWorktree.spinUp', (item?: TicketItem) => spinUp(jira, tree, item));
-  register(context, 'jiraWorktree.done', (item?: TicketItem) => done(jira, tree, item));
-  register(context, 'jiraWorktree.cancel', (item?: TicketItem) => cancel(jira, tree, item));
-  register(context, 'jiraWorktree.createPr', (item?: TicketItem) => createPr(jira, tree, item));
+  register(context, 'jiraWorktree.spinUp', (item?: TicketRef) => spinUp(jira, panel, item));
+  register(context, 'jiraWorktree.done', (item?: TicketRef) => done(jira, panel, item));
+  register(context, 'jiraWorktree.cancel', (item?: TicketRef) => cancel(jira, panel, item));
+  register(context, 'jiraWorktree.createPr', (item?: TicketRef) => createPr(jira, panel, item));
   register(context, 'jiraWorktree.startClaude', () => startClaude());
-  register(context, 'jiraWorktree.openTicket', (item?: TicketItem) => openTicket(jira, item));
+  register(context, 'jiraWorktree.openTicket', (item?: TicketRef) => openTicket(jira, item));
 
   greetWorktreeWindow(context);
 }
@@ -181,7 +196,7 @@ function register(context: vscode.ExtensionContext, id: string, fn: (...args: an
   context.subscriptions.push(vscode.commands.registerCommand(id, fn));
 }
 
-async function spinUp(jira: JiraClient, tree: TicketTree, item?: TicketItem) {
+async function spinUp(jira: JiraClient, panel: TicketPanel, item?: TicketRef) {
   let key = item?.ticket.key;
   if (!key) {
     key = await vscode.window.showInputBox({ prompt: 'Jira ticket key (e.g. GPM-1234)' });
@@ -288,13 +303,13 @@ async function spinUp(jira: JiraClient, tree: TicketTree, item?: TicketItem) {
   );
 
   if (warnings.length) vscode.window.showWarningMessage(`${key}: ${warnings.join(' · ')}`);
-  tree.refresh();
+  panel.refresh();
 }
 
 // Resolve the worktree a command targets: a sidebar item in the main window, or
 // the current window when it is itself a jira-worktree checkout.
 async function resolveWorktree(
-  item?: TicketItem
+  item?: TicketRef
 ): Promise<
   { key: string; root: string; repo: string; state: any; insideWorktree: boolean } | undefined
 > {
@@ -354,7 +369,7 @@ async function advanceToReviewOrWarn(jira: JiraClient, key: string) {
 }
 
 // Complete: remove the worktree and, with doneTransition set, move the ticket on.
-async function done(jira: JiraClient, tree: TicketTree, item?: TicketItem) {
+async function done(jira: JiraClient, panel: TicketPanel, item?: TicketRef) {
   const t = await resolveWorktree(item);
   if (!t) return;
   // Read before removal — the worktree folder is gone by the time we transition.
@@ -373,11 +388,11 @@ async function done(jira: JiraClient, tree: TicketTree, item?: TicketItem) {
   if (!removed) return;
   if (transition) await transitionOrWarn(jira, t.key, transition);
   if (t.insideWorktree) vscode.commands.executeCommand('workbench.action.closeWindow');
-  else tree.refresh();
+  else panel.refresh();
 }
 
 // Cancel: remove the worktree AND put the ticket back where spin-up found it.
-async function cancel(jira: JiraClient, tree: TicketTree, item?: TicketItem) {
+async function cancel(jira: JiraClient, panel: TicketPanel, item?: TicketRef) {
   const t = await resolveWorktree(item);
   if (!t) return;
   const target: string = t.state.previousStatus ?? 'To Do';
@@ -400,12 +415,12 @@ async function cancel(jira: JiraClient, tree: TicketTree, item?: TicketItem) {
     vscode.window.showWarningMessage(`${t.key}: could not revert status: ${e.message}`);
   }
   if (t.insideWorktree) vscode.commands.executeCommand('workbench.action.closeWindow');
-  else tree.refresh();
+  else panel.refresh();
 }
 
 // Push the ticket branch and open a PR. Base branch and labels are picked
 // interactively; nothing (push included) happens before the final confirm.
-async function createPr(jira: JiraClient, tree: TicketTree, item?: TicketItem) {
+async function createPr(jira: JiraClient, panel: TicketPanel, item?: TicketRef) {
   const t = await resolveWorktree(item);
   if (!t) return;
   const branch = t.key.toLowerCase();
@@ -542,7 +557,7 @@ async function createPr(jira: JiraClient, tree: TicketTree, item?: TicketItem) {
     return;
   }
   if (t.insideWorktree) vscode.commands.executeCommand('workbench.action.closeWindow');
-  else tree.refresh();
+  else panel.refresh();
 }
 
 async function confirmRemove(
@@ -733,7 +748,7 @@ async function startClaude() {
   term.sendText(`claude ${extraArgs ? extraArgs + ' ' : ''}"${prompt}"`, true);
 }
 
-function openTicket(jira: JiraClient, item?: TicketItem) {
+function openTicket(jira: JiraClient, item?: TicketRef) {
   const key = item?.ticket.key ?? currentWorktreeState()?.state.key;
   if (!key) return;
   vscode.env.openExternal(vscode.Uri.parse(`${jira.siteUrl}/browse/${key}`));
