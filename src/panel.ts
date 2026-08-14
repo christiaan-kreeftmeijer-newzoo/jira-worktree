@@ -7,7 +7,6 @@ import { Model, TicketStore } from './model';
 const ROW_COMMANDS = new Set([
   'jiraWorktree.spinUp',
   'jiraWorktree.done',
-  'jiraWorktree.cancel',
   'jiraWorktree.createPr',
   'jiraWorktree.openTicket',
 ]);
@@ -291,8 +290,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) =>
 
 const ACTIONS = {
   'ticket-active': [
-    { command: 'jiraWorktree.done', icon: 'check', title: 'Complete (remove worktree)' },
-    { command: 'jiraWorktree.cancel', icon: 'x', title: 'Cancel (remove worktree, revert ticket)' },
+    { command: 'jiraWorktree.done', icon: 'trash', title: 'Remove worktree (Jira untouched)' },
     { command: 'jiraWorktree.createPr', icon: 'git-pull-request', title: 'Create PR' },
     { command: 'jiraWorktree.openTicket', icon: 'link-external', title: 'Open ticket in browser' },
   ],
