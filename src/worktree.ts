@@ -22,13 +22,34 @@ export async function repoRoot(folder: string): Promise<string | undefined> {
   }
 }
 
+// One flat folder per worktree. Ticket keys are already safe; branch names carry
+// slashes, which would nest the folder where scanWorktrees never looks.
 export function worktreePathFor(repo: string, key: string): string {
-  return path.join(path.dirname(repo), `${path.basename(repo)}.worktrees`, key.toLowerCase());
+  const folder = key.toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
+  return path.join(path.dirname(repo), `${path.basename(repo)}.worktrees`, folder);
 }
 
 export async function currentBranch(repo: string): Promise<string | undefined> {
   const name = await git(repo, 'rev-parse', '--abbrev-ref', 'HEAD');
   return name === 'HEAD' ? undefined : name; // detached HEAD has no branch name
+}
+
+// Most recently committed first: with hundreds of branches around, alphabetical
+// buries the one you actually want.
+export async function localBranches(cwd: string): Promise<string[]> {
+  const out = await git(cwd, 'branch', '--sort=-committerdate', '--format', '%(refname:short)');
+  return out.split('\n').map((s) => s.trim()).filter(Boolean);
+}
+
+// Branches git will not check out a second time: the main repo's own branch and
+// anything already sitting in another worktree.
+export async function checkedOutBranches(cwd: string): Promise<string[]> {
+  const out = await git(cwd, 'worktree', 'list', '--porcelain');
+  const prefix = 'branch refs/heads/';
+  return out
+    .split('\n')
+    .filter((l) => l.startsWith(prefix))
+    .map((l) => l.slice(prefix.length).trim());
 }
 
 export async function remoteBranches(cwd: string): Promise<string[]> {
@@ -101,7 +122,7 @@ export async function inferBaseBranch(
   return candidates.sort((a, b) => a.length - b.length || a.localeCompare(b))[0];
 }
 
-async function branchExists(repo: string, branch: string): Promise<boolean> {
+export async function branchExists(repo: string, branch: string): Promise<boolean> {
   try {
     await git(repo, 'rev-parse', '--verify', `refs/heads/${branch}`);
     return true;
@@ -112,7 +133,8 @@ async function branchExists(repo: string, branch: string): Promise<boolean> {
 
 export async function createWorktree(
   repo: string,
-  key: string
+  key: string,
+  base?: string
 ): Promise<{ path: string; created: boolean; baseBranch?: string }> {
   const wtPath = worktreePathFor(repo, key);
   if (fs.existsSync(wtPath)) return { path: wtPath, created: false };
@@ -128,11 +150,24 @@ export async function createWorktree(
     ]);
     return { path: wtPath, created: true, baseBranch };
   }
-  // New branches fork from whatever the main checkout has checked out right now;
-  // remember that branch so Create PR can default its base to it.
-  const baseBranch = await currentBranch(repo);
-  await git(repo, 'worktree', 'add', '-b', branch, wtPath, 'HEAD');
+  // New branches fork from the branch you picked, or from whatever the main
+  // checkout has open when nothing was picked. Remember it either way, so Create
+  // PR can default its base to it.
+  const baseBranch = base ?? (await currentBranch(repo));
+  await git(repo, 'worktree', 'add', '-b', branch, wtPath, baseBranch ?? 'HEAD');
   return { path: wtPath, created: true, baseBranch };
+}
+
+// A worktree for a branch that already exists — no new branch, no ticket. The
+// caller has already settled what to do when the folder is there.
+export async function addWorktreeForBranch(repo: string, branch: string): Promise<string> {
+  const wtPath = worktreePathFor(repo, branch);
+  fs.mkdirSync(path.dirname(wtPath), { recursive: true });
+  // Clears admin entries for worktrees whose folder is gone, which git would
+  // otherwise refuse to add again. Touches nothing that still exists.
+  await git(repo, 'worktree', 'prune');
+  await git(repo, 'worktree', 'add', wtPath, branch);
+  return wtPath;
 }
 
 // info/exclude is shared by all worktrees, so our marker files never show up in git status.

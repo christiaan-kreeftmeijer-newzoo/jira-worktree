@@ -181,10 +181,20 @@ export function activate(context: vscode.ExtensionContext) {
     if (await jira.promptCredentials()) panel.refresh();
   });
   register(context, 'jiraWorktree.spinUp', (item?: TicketRef) => spinUp(jira, panel, item));
+  register(context, 'jiraWorktree.openBranch', (item?: TicketRef) => openBranch(panel, item));
   register(context, 'jiraWorktree.done', (item?: TicketRef) => done(panel, item));
   register(context, 'jiraWorktree.createPr', (item?: TicketRef) => createPr(jira, panel, item));
   register(context, 'jiraWorktree.startClaude', () => startClaude());
   register(context, 'jiraWorktree.openTicket', (item?: TicketRef) => openTicket(jira, item));
+
+  // The branch folder is long and rarely the reason you opened the sidebar, so it
+  // starts folded. Only once: after that it stays however you left it.
+  if (!context.globalState.get('seededBranchFold')) {
+    context.globalState.update('seededBranchFold', true);
+    context.globalState.update(COLLAPSED_GROUPS, [
+      ...new Set([...collapsedGroups(), 'group-local-branches']),
+    ]);
+  }
 
   greetWorktreeWindow(context);
 }
@@ -193,6 +203,154 @@ export function deactivate() {}
 
 function register(context: vscode.ExtensionContext, id: string, fn: (...args: any[]) => any) {
   context.subscriptions.push(vscode.commands.registerCommand(id, fn));
+}
+
+// Which branch to fork from. The main window's own branch comes first and is
+// preselected, so Enter alone still does what spin-up always did.
+async function pickBaseBranch(repo: string, placeHolder: string): Promise<string | undefined> {
+  const current = await wt.currentBranch(repo).catch(() => undefined);
+  const branches = await wt.localBranches(repo);
+  const ordered = [...(current ? [current] : []), ...branches.filter((b) => b !== current)];
+  // Say so rather than cancelling the spin-up without a word.
+  if (!ordered.length) {
+    vscode.window.showErrorMessage('This repo has no local branches to fork from.');
+    return undefined;
+  }
+  const picked = await vscode.window.showQuickPick(
+    ordered.map((b) => ({ label: b, description: b === current ? 'current branch' : undefined })),
+    { placeHolder }
+  );
+  return picked?.label;
+}
+
+// The repo a command works on: the only one, or the one you pick.
+async function pickRepo(repos: string[], placeHolder: string): Promise<string | undefined> {
+  if (repos.length === 1) return repos[0];
+  const picked = await vscode.window.showQuickPick(
+    repos.map((r) => ({ label: path.basename(r), detail: r })),
+    { placeHolder }
+  );
+  return picked?.detail;
+}
+
+// Make a worktree for a branch that already exists. No ticket, so no brief, no
+// Jira, no Claude — just the checkout in its own window.
+async function openBranch(panel: TicketPanel, item?: TicketRef) {
+  const repos = await workspaceRepos();
+  if (!repos.length) {
+    vscode.window.showErrorMessage('No git repository in the current workspace.');
+    return;
+  }
+  const repo =
+    item?.repo && repos.includes(item.repo)
+      ? item.repo
+      : await pickRepo(repos, 'Which repo should this worktree come from?');
+  if (!repo) return;
+
+  let branch = item?.ticket.key;
+  if (!branch) {
+    // Command palette route: git refuses a branch that is already checked out
+    // somewhere, so those are left out rather than offered and then failing.
+    let options: string[];
+    try {
+      const taken = new Set(await wt.checkedOutBranches(repo));
+      options = (await wt.localBranches(repo)).filter((b) => !taken.has(b));
+    } catch (e: any) {
+      vscode.window.showErrorMessage(`Could not list branches: ${e.message}`);
+      return;
+    }
+    if (!options.length) {
+      vscode.window.showInformationMessage('Every local branch is already checked out somewhere.');
+      return;
+    }
+    branch = (
+      await vscode.window.showQuickPick(options, { placeHolder: 'Open which branch as a worktree?' })
+    )?.trim();
+    if (!branch) return;
+  }
+
+  const wtPath = wt.worktreePathFor(repo, branch);
+  if (fs.existsSync(wtPath)) {
+    const on = await wt.currentBranch(wtPath).catch(() => undefined);
+    // The worktree is already there: show it.
+    if (on === branch) {
+      await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(wtPath), {
+        forceNewWindow: true,
+      });
+      return;
+    }
+    // Two branch names can sanitise to the same folder name.
+    if (on) {
+      vscode.window.showErrorMessage(
+        `${wtPath} already holds “${on}”. Remove that worktree first, or rename one of the branches.`
+      );
+      return;
+    }
+    // No git in it at all: a folder a removed worktree left behind, usually with
+    // nothing but a build cache. Opening it would give you a broken window, so
+    // offer to clear it instead of failing.
+    const inside = fs.readdirSync(wtPath).length;
+    const go = await vscode.window.showWarningMessage(
+      `“${path.basename(wtPath)}” is a leftover folder, not a worktree.`,
+      {
+        modal: true,
+        detail: `${wtPath}\n\nIt holds ${inside} item(s) and no git checkout — a removed worktree left it behind. Move it to the Bin and create the worktree for ${branch}?`,
+      },
+      'Move to Bin and Continue'
+    );
+    if (go !== 'Move to Bin and Continue') return;
+    // The Bin, not rm: nothing here should have been worth keeping, but that is
+    // a guess about a folder somebody else's tooling made.
+    try {
+      await vscode.workspace.fs.delete(vscode.Uri.file(wtPath), {
+        recursive: true,
+        useTrash: true,
+      });
+    } catch (e: any) {
+      vscode.window.showErrorMessage(`Could not move ${wtPath} to the Bin: ${e.message}`);
+      return;
+    }
+  }
+
+  const cfg = vscode.workspace.getConfiguration('jiraWorktree', vscode.Uri.file(repo));
+  const warnings: string[] = [];
+  try {
+    await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: `Worktree for ${branch}` },
+      async (progress) => {
+        progress.report({ message: 'creating worktree…' });
+        await wt.addWorktreeForBranch(repo, branch!);
+        await wt.ensureExcludes(repo, [BRIEF, STATE, wt.PR_NOTES_FILE]);
+        // No key: that absence is what marks this worktree as a plain branch, in
+        // the sidebar and in its own window.
+        fs.writeFileSync(
+          path.join(wtPath, STATE),
+          JSON.stringify({ branch, summary: '', mainRepo: repo }, null, 2)
+        );
+
+        const seed = cfg.get<string>('seedCommand', '');
+        if (seed) {
+          progress.report({ message: 'seeding…' });
+          const res = await wt.runSeed(seed, wtPath, repo, branch!);
+          output.appendLine(`[seed ${branch}] exit ${res.code}\n${res.output}`);
+          if (res.code !== 0) {
+            warnings.push(`seed command exited ${res.code} (see Output → Jira Worktree)`);
+          }
+        }
+
+        progress.report({ message: 'opening window…' });
+        await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(wtPath), {
+          forceNewWindow: true,
+        });
+      }
+    );
+  } catch (e: any) {
+    vscode.window.showErrorMessage(`Worktree for ${branch}: ${e.message}`);
+    return;
+  }
+
+  if (warnings.length) vscode.window.showWarningMessage(`${branch}: ${warnings.join(' · ')}`);
+  panel.refresh();
 }
 
 async function spinUp(jira: JiraClient, panel: TicketPanel, item?: TicketRef) {
@@ -208,15 +366,8 @@ async function spinUp(jira: JiraClient, panel: TicketPanel, item?: TicketRef) {
     vscode.window.showErrorMessage('No git repository in the current workspace.');
     return;
   }
-  let repo = repos[0];
-  if (repos.length > 1) {
-    const picked = await vscode.window.showQuickPick(
-      repos.map((r) => ({ label: path.basename(r), detail: r })),
-      { placeHolder: 'Which repo should this worktree come from?' }
-    );
-    if (!picked) return;
-    repo = picked.detail;
-  }
+  const repo = await pickRepo(repos, 'Which repo should this worktree come from?');
+  if (!repo) return;
 
   // Re-click: worktree already exists → stamp a new start request and (re)open its window.
   const existing = wt.worktreePathFor(repo, key);
@@ -226,6 +377,14 @@ async function spinUp(jira: JiraClient, panel: TicketPanel, item?: TicketRef) {
       forceNewWindow: true,
     });
     return;
+  }
+
+  // Which branch this one forks from. Only a question for a branch that doesn't
+  // exist yet — a reused branch already forked somewhere long ago.
+  let base: string | undefined;
+  if (!(await wt.branchExists(repo, key.toLowerCase()))) {
+    base = await pickBaseBranch(repo, `Branch ${key} off which branch?`);
+    if (!base) return;
   }
 
   const cfg = vscode.workspace.getConfiguration('jiraWorktree', vscode.Uri.file(repo));
@@ -243,7 +402,7 @@ async function spinUp(jira: JiraClient, panel: TicketPanel, item?: TicketRef) {
       }
 
       progress.report({ message: 'creating worktree…' });
-      const { path: wtPath, baseBranch } = await wt.createWorktree(repo, key!);
+      const { path: wtPath, baseBranch } = await wt.createWorktree(repo, key!, base);
       await wt.ensureExcludes(repo, [BRIEF, STATE, wt.PR_NOTES_FILE]);
       if (detail) fs.writeFileSync(path.join(wtPath, BRIEF), briefMarkdown(detail));
       fs.writeFileSync(
@@ -335,7 +494,7 @@ async function resolveWorktree(
     return undefined;
   }
   return {
-    key: info.state.key,
+    key: info.state.key ?? info.state.branch,
     root: info.root,
     repo: info.state.mainRepo,
     state: info.state,
@@ -402,7 +561,7 @@ async function advanceToReviewOrWarn(jira: JiraClient, key: string) {
 async function done(panel: TicketPanel, item?: TicketRef) {
   const t = await resolveWorktree(item);
   if (!t) return;
-  const removed = await confirmRemove(t.key, t.root, t.repo);
+  const removed = await confirmRemove(t.key, t.root, t.repo, isBranchWorktree(t.state));
   if (!removed) return;
   if (t.insideWorktree) vscode.commands.executeCommand('workbench.action.closeWindow');
   else panel.refresh();
@@ -550,12 +709,19 @@ async function createPr(jira: JiraClient, panel: TicketPanel, item?: TicketRef) 
   else panel.refresh();
 }
 
-async function confirmRemove(key: string, wtPath: string, repo: string): Promise<boolean> {
+async function confirmRemove(
+  key: string,
+  wtPath: string,
+  repo: string,
+  branchOnly = false
+): Promise<boolean> {
   const ok = await vscode.window.showWarningMessage(
     `Remove worktree for ${key}?`,
     {
       modal: true,
-      detail: `${wtPath}\n\nThe branch is kept — only the checkout is removed. The Jira ticket is not touched.`,
+      detail: `${wtPath}\n\nThe branch is kept — only the checkout is removed.${
+        branchOnly ? '' : ' The Jira ticket is not touched.'
+      }`,
     },
     'Remove'
   );
@@ -595,6 +761,16 @@ function stampStartRequest(wtRoot: string, fallbackState: Record<string, unknown
   fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
 }
 
+// A worktree made from a plain branch: it has a branch and no ticket key.
+function isBranchWorktree(state: any): boolean {
+  return !!state?.branch && !state?.key;
+}
+
+// What to call this worktree on screen.
+function worktreeLabel(state: any): string {
+  return state?.key ?? state?.branch ?? 'worktree';
+}
+
 function readState(wtRoot: string): any | undefined {
   try {
     return JSON.parse(fs.readFileSync(path.join(wtRoot, STATE), 'utf8'));
@@ -616,19 +792,27 @@ async function greetWorktreeWindow(context: vscode.ExtensionContext) {
   const info = currentWorktreeState();
   if (!info) return;
 
+  const branchOnly = isBranchWorktree(info.state);
+
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
-  status.text = `$(bug) ${info.state.key}`;
-  status.tooltip = `${info.state.summary}\nClick to start Claude on this ticket`;
-  status.command = 'jiraWorktree.startClaude';
+  status.text = branchOnly ? `$(git-branch) ${info.state.branch}` : `$(bug) ${info.state.key}`;
+  status.tooltip = branchOnly
+    ? `Worktree for branch ${info.state.branch}`
+    : `${info.state.summary}\nClick to start Claude on this ticket`;
+  if (!branchOnly) status.command = 'jiraWorktree.startClaude';
   status.show();
   context.subscriptions.push(status);
 
-  const prButton = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99);
-  prButton.text = '$(git-pull-request) Create PR';
-  prButton.tooltip = `Push ${info.state.key} and open a pull request (pick base branch + labels)`;
-  prButton.command = 'jiraWorktree.createPr';
-  prButton.show();
-  context.subscriptions.push(prButton);
+  // Create PR builds its title and its Jira step out of the ticket, so a branch
+  // worktree doesn't get the button.
+  if (!branchOnly) {
+    const prButton = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99);
+    prButton.text = '$(git-pull-request) Create PR';
+    prButton.tooltip = `Push ${info.state.key} and open a pull request (pick base branch + labels)`;
+    prButton.command = 'jiraWorktree.createPr';
+    prButton.show();
+    context.subscriptions.push(prButton);
+  }
 
   // Zero-click flow: start Claude for every new start request (initial open and
   // re-clicks from the sidebar), but not on plain window reloads.
@@ -647,7 +831,7 @@ async function greetWorktreeWindow(context: vscode.ExtensionContext) {
     if (!fs.existsSync(info.root)) vscode.commands.executeCommand('workbench.action.closeWindow');
   });
   context.subscriptions.push(watcher);
-  await maybeAutoStart(context);
+  if (!branchOnly) await maybeAutoStart(context);
 }
 
 // There is no API to close another VS Code window, but the extension runs in the
@@ -674,7 +858,7 @@ async function maybeClose(context: vscode.ExtensionContext): Promise<boolean> {
 
 async function maybeAutoStart(context: vscode.ExtensionContext) {
   const info = currentWorktreeState();
-  if (!info) return;
+  if (!info || isBranchWorktree(info.state)) return;
   const cfg = vscode.workspace.getConfiguration('jiraWorktree', vscode.Uri.file(info.root));
 
   const req = info.state.startRequest;
@@ -719,16 +903,21 @@ async function startClaude() {
         rawPrompt,
         vscode.ViewColumn.Active
       );
-      output.appendLine(`[start ${info.state.key}] opened native Claude panel`);
+      output.appendLine(`[start ${worktreeLabel(info.state)}] opened native Claude panel`);
       return;
     } catch (e: any) {
-      output.appendLine(`[start ${info.state.key}] native panel failed (${e.message}) — using terminal`);
+      output.appendLine(
+        `[start ${worktreeLabel(info.state)}] native panel failed (${e.message}) — using terminal`
+      );
     }
   }
 
   const prompt = rawPrompt.replace(/([$"\\`])/g, '\\$1');
   const extraArgs = cfg.get<string>('claudeArgs', '').trim();
-  const term = vscode.window.createTerminal({ name: `Claude · ${info.state.key}`, cwd: info.root });
+  const term = vscode.window.createTerminal({
+    name: `Claude · ${worktreeLabel(info.state)}`,
+    cwd: info.root,
+  });
   term.show();
   term.sendText(`claude ${extraArgs ? extraArgs + ' ' : ''}"${prompt}"`, true);
 }

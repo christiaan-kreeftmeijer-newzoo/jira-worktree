@@ -6,6 +6,7 @@ import { Model, TicketStore } from './model';
 // rest of the command palette.
 const ROW_COMMANDS = new Set([
   'jiraWorktree.spinUp',
+  'jiraWorktree.openBranch',
   'jiraWorktree.done',
   'jiraWorktree.createPr',
   'jiraWorktree.openTicket',
@@ -132,6 +133,7 @@ export class TicketPanel implements vscode.WebviewViewProvider {
         if (!ROW_COMMANDS.has(command)) return;
         vscode.commands.executeCommand(command, {
           ticket: { key: String(m.key ?? ''), summary: String(m.summary ?? '') },
+          repo: m.repo ? String(m.repo) : undefined,
         });
         return;
       }
@@ -155,7 +157,10 @@ export class TicketPanel implements vscode.WebviewViewProvider {
       script-src 'nonce-${nonce}';">
 <link href="${codicons}" rel="stylesheet">
 <style>
+  html, body { height: 100%; }
   body {
+    display: flex;
+    flex-direction: column;
     margin: 0;
     padding: 0;
     color: var(--vscode-sideBar-foreground, var(--vscode-foreground));
@@ -163,11 +168,8 @@ export class TicketPanel implements vscode.WebviewViewProvider {
     font-size: var(--vscode-font-size);
     user-select: none;
   }
-  /* Sticky so the box stays put while the list scrolls under it. */
   #top {
-    position: sticky;
-    top: 0;
-    z-index: 1;
+    flex: none;
     padding: 6px 8px 4px;
     background: var(--vscode-sideBar-background, var(--vscode-editor-background));
   }
@@ -214,7 +216,25 @@ export class TicketPanel implements vscode.WebviewViewProvider {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  #list { padding-bottom: 6px; }
+  /* The list takes the room that is left and scrolls inside it, so the branch
+     folder can sit against the bottom edge instead of under the last status. */
+  #list { flex: 1 1 auto; overflow-y: auto; padding-bottom: 6px; }
+  #footer {
+    flex: none;
+    max-height: 60%;
+    overflow-y: auto;
+    border-top: 1px solid var(--vscode-sideBarSectionHeader-border,
+                             var(--vscode-panel-border, rgba(128, 128, 128, 0.35)));
+  }
+  /* No branch folder, no divider hanging at the bottom of the panel. */
+  #footer:empty { border-top: 0; }
+  /* Its own header stays put while its rows scroll under it. */
+  #footer .group {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+  }
   .row {
     display: flex;
     align-items: center;
@@ -232,7 +252,8 @@ export class TicketPanel implements vscode.WebviewViewProvider {
   .row .codicon { font-size: 16px; flex: none; }
   .ticket { padding-left: 12px; }
   .ticket.active .codicon-bug,
-  .ticket.active .codicon-tasklist { color: var(--vscode-charts-green); }
+  .ticket.active .codicon-tasklist,
+  .ticket.active .codicon-git-branch { color: var(--vscode-charts-green); }
   /* The label gives way first; the description keeps its text up to half the row. */
   .label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .key { opacity: 0.9; }
@@ -272,7 +293,7 @@ export class TicketPanel implements vscode.WebviewViewProvider {
   <div id="box">
     <span class="codicon codicon-search"></span>
     <input id="q" type="text" spellcheck="false" autocomplete="off"
-           placeholder="Search tickets…" aria-label="Search tickets">
+           placeholder="Search tickets and branches…" aria-label="Search tickets and branches">
     <button id="clear" title="Clear search" aria-label="Clear search">
       <span class="codicon codicon-close"></span>
     </button>
@@ -280,10 +301,12 @@ export class TicketPanel implements vscode.WebviewViewProvider {
   <div id="filters"></div>
 </div>
 <div id="list"></div>
+<div id="footer"></div>
 <script nonce="${nonce}">
 const api = acquireVsCodeApi();
 const input = document.getElementById('q');
 const list = document.getElementById('list');
+const footer = document.getElementById('footer');
 const filters = document.getElementById('filters');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -297,6 +320,18 @@ const ACTIONS = {
   ticket: [
     { command: 'jiraWorktree.openTicket', icon: 'link-external', title: 'Open ticket in browser' },
   ],
+  'branch-active': [
+    { command: 'jiraWorktree.done', icon: 'trash', title: 'Remove worktree (branch is kept)' },
+  ],
+  branch: [],
+};
+
+// What a plain click on the row does, as opposed to its hover buttons.
+const OPEN = {
+  branch: 'jiraWorktree.openBranch',
+  'branch-active': 'jiraWorktree.openBranch',
+  ticket: 'jiraWorktree.spinUp',
+  'ticket-active': 'jiraWorktree.spinUp',
 };
 
 let collapsed = new Set();
@@ -306,6 +341,7 @@ const rowHtml = (r) => {
   const ctx = esc(JSON.stringify({
     webviewSection: r.section,
     ticket: { key: r.key, summary: r.summary },
+    repo: r.repo,
     preventDefaultContextMenuItems: true,
   }));
   const actions = ACTIONS[r.section]
@@ -314,6 +350,7 @@ const rowHtml = (r) => {
     .join('');
   return \`<div class="row ticket\${r.active ? ' active' : ''}" tabindex="0" role="button"
     data-key="\${esc(r.key)}" data-summary="\${esc(r.summary)}" title="\${esc(r.tooltip)}"
+    data-open="\${OPEN[r.section]}" data-repo="\${esc(r.repo ?? '')}"
     data-vscode-context="\${ctx}">
     <span class="codicon codicon-\${r.icon}"></span>
     <span class="label"><span class="key">\${esc(r.key)}</span>&nbsp;&nbsp;\${esc(r.summary)}</span>
@@ -354,20 +391,25 @@ const render = (msg) => {
   // debounce carries the older query and would undo what was just typed. Only
   // an explicit setQuery (Clear All Filters) touches it.
   document.body.classList.toggle('has-query', !!input.value);
-  const keep = window.scrollY;
+  // The branch folder lives in the footer, so it is always the bottom of the
+  // panel — never wedged against the last status folder.
+  const inFooter = (g) => g.id.indexOf('group-local-branches') === 0;
+  const groups = model.groups.filter((g) => !inFooter(g));
+  footer.innerHTML = model.groups.filter(inFooter).map(groupHtml).join('');
+  const keep = list.scrollTop;
   if (model.needsAuth) {
     list.innerHTML = '<div class="empty">Connect your Atlassian account to list your tickets.<br>' +
       '<a id="auth">Set Credentials</a></div>';
     document.getElementById('auth').onclick = () => api.postMessage({ type: 'setCredentials' });
     return;
   }
-  if (!model.groups.length) {
+  if (!groups.length) {
     list.innerHTML = '<div class="empty">' +
       (input.value ? 'No tickets match “' + esc(input.value) + '”.' : 'No open tickets.') + '</div>';
     return;
   }
-  list.innerHTML = model.groups.map(groupHtml).join('');
-  window.scrollTo(0, keep);
+  list.innerHTML = groups.map(groupHtml).join('');
+  list.scrollTop = keep;
 };
 
 let timer;
@@ -381,7 +423,7 @@ input.addEventListener('input', () => sendQuery(false));
 input.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') sendQuery(true);
   if (e.key === 'Escape') { input.value = ''; sendQuery(true); }
-  if (e.key === 'ArrowDown') { e.preventDefault(); list.querySelector('.row')?.focus(); }
+  if (e.key === 'ArrowDown') { e.preventDefault(); allRows()[0]?.focus(); }
 });
 document.getElementById('clear').addEventListener('click', () => {
   input.value = '';
@@ -399,6 +441,7 @@ const activate = (target) => {
       command: button.dataset.command,
       key: row.dataset.key,
       summary: row.dataset.summary,
+      repo: row.dataset.repo,
     });
     return;
   }
@@ -410,12 +453,18 @@ const activate = (target) => {
     if (last) render(last);
     return;
   }
-  api.postMessage({ type: 'command', command: 'jiraWorktree.spinUp', key: row.dataset.key,
-    summary: row.dataset.summary });
+  api.postMessage({ type: 'command', command: row.dataset.open, key: row.dataset.key,
+    summary: row.dataset.summary, repo: row.dataset.repo });
 };
-list.addEventListener('click', (e) => activate(e.target));
-list.addEventListener('keydown', (e) => {
-  const rows = [...list.querySelectorAll('.row')];
+// Arrow keys walk from the ticket list straight into the branch folder, so the
+// two containers behave as one list.
+const allRows = () => [...list.querySelectorAll('.row'), ...footer.querySelectorAll('.row')];
+[list, footer].forEach((box) => {
+  box.addEventListener('click', (e) => activate(e.target));
+  box.addEventListener('keydown', onKeys);
+});
+function onKeys(e) {
+  const rows = allRows();
   const i = rows.indexOf(document.activeElement);
   if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(e.target); }
   if (e.key === 'ArrowDown') { e.preventDefault(); (rows[i + 1] ?? rows[i])?.focus(); }
@@ -423,7 +472,7 @@ list.addEventListener('keydown', (e) => {
     e.preventDefault();
     i <= 0 ? input.focus() : rows[i - 1].focus();
   }
-});
+}
 
 window.addEventListener('message', (e) => {
   const msg = e.data;

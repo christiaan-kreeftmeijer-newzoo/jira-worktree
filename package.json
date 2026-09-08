@@ -2,7 +2,7 @@
   "name": "jira-worktree",
   "displayName": "Jira Worktree",
   "description": "Click a Jira ticket → git worktree in a new VS Code window with Claude briefed on the ticket.",
-  "version": "0.24.0",
+  "version": "0.25.0",
   "publisher": "newzoo",
   "icon": "media/icon.png",
   "private": true,
@@ -96,6 +96,11 @@
         "category": "Jira Worktree"
       },
       {
+        "command": "jiraWorktree.openBranch",
+        "title": "Open Local Branch as Worktree…",
+        "category": "Jira Worktree"
+      },
+      {
         "command": "jiraWorktree.done",
         "title": "Remove Worktree",
         "icon": "$(trash)",
@@ -177,6 +182,11 @@
           "command": "jiraWorktree.spinUp",
           "when": "webviewId == jiraWorktree.tickets && webviewSection == ticket",
           "group": "inline@5"
+        },
+        {
+          "command": "jiraWorktree.done",
+          "when": "webviewId == jiraWorktree.tickets && webviewSection == branch-active",
+          "group": "inline@1"
         }
       ]
     },

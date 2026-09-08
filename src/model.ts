@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { JiraClient, PersonRef, TicketSummary } from './jira';
-import { repoRoot, STATE_FILE } from './worktree';
+import { checkedOutBranches, localBranches, repoRoot, STATE_FILE } from './worktree';
 
 export interface Filters {
   types: string[];
@@ -19,7 +19,9 @@ export interface Row {
   tooltip: string;
   icon: string;
   active: boolean;
-  section: 'ticket' | 'ticket-active';
+  section: 'ticket' | 'ticket-active' | 'branch' | 'branch-active';
+  // Branch rows only: a bare branch name doesn't say which repo it came from.
+  repo?: string;
 }
 
 export interface Group {
@@ -47,7 +49,12 @@ export interface Model {
 // works — a row posted up from the webview, or a context-menu payload.
 export interface TicketRef {
   ticket: { key: string; summary: string };
+  repo?: string;
 }
+
+// The branch list is folded shut by default, so showing every branch a long-lived
+// repo carries would only cost scrolling. Search reaches the rest.
+const BRANCH_LIMIT = 25;
 
 export class TicketStore {
   private seenTypes = new Set<string>();
@@ -60,6 +67,7 @@ export class TicketStore {
     triageTotal?: number;
   };
   private hits?: { query: string; tickets: TicketSummary[]; truncated: boolean };
+  private branchCache?: { repo: string; branches: string[] }[];
   private searching?: string;
   lastFetched = 0;
 
@@ -117,7 +125,9 @@ export class TicketStore {
     }
 
     const f = this.filters();
-    const worktrees = scanWorktrees(await workspaceRepos());
+    const repos = await workspaceRepos();
+    const worktrees = scanWorktrees(repos);
+    if (!(opts.reuseData && this.branchCache)) this.branchCache = await scanBranches(repos);
     // Only the assignee filter and the status toggle change what Jira returns;
     // everything else is narrowed down here, so the cache keys on just those.
     const signature = JSON.stringify([this.allOpen(), f.people.map((p) => p.id).sort()]);
@@ -204,9 +214,13 @@ export class TicketStore {
         rows: worktrees
           .filter((w) => matches([w.key, w.summary]))
           .sort(byKey)
-          .map((w) => row({ key: w.key, summary: w.summary, status: '', assigned: true }, true, {
-            worktreeOnly: true,
-          })),
+          .map((w) =>
+            w.branch
+              ? branchRow(w.key, { active: true })
+              : row({ key: w.key, summary: w.summary, status: '', assigned: true }, true, {
+                  worktreeOnly: true,
+                })
+          ),
       },
       ...[...byStatus.entries()]
         .sort(
@@ -231,6 +245,7 @@ export class TicketStore {
           .sort(byKey)
           .map((t) => row(t, wtKeys.has(t.key), { showAssignee })),
       },
+      ...branchGroups(this.branchCache ?? [], matches),
     ].filter((g) => g.rows.length > 0);
 
     return {
@@ -241,6 +256,43 @@ export class TicketStore {
       searching: this.searchPending(),
     };
   }
+}
+
+// A local branch, either as a row you click to make a worktree, or as a worktree
+// that already exists. No ticket behind it, so no PR button and no Jira link.
+function branchRow(branch: string, opts: { active: boolean; repo?: string; note?: string }): Row {
+  return {
+    key: branch,
+    summary: '',
+    description: opts.active ? 'worktree \u2713' : opts.note ?? '',
+    tooltip: `${branch}\n${
+      opts.active ? 'Worktree exists — click to open its window' : 'Click to create a worktree here'
+    }`,
+    icon: 'git-branch',
+    active: opts.active,
+    section: opts.active ? 'branch-active' : 'branch',
+    repo: opts.repo,
+  };
+}
+
+// One folder per repo, so a multi-repo workspace doesn't merge two branch lists
+// into an ambiguous one.
+function branchGroups(
+  cache: { repo: string; branches: string[] }[],
+  matches: (haystack: (string | undefined)[]) => boolean
+): Group[] {
+  return cache.map(({ repo, branches }, i) => {
+    const hits = branches.filter((b) => matches([b]));
+    return {
+      // The first repo keeps the plain id, so the "starts folded" seed still finds
+      // it in the workspaces that have more than one.
+      id: i === 0 ? 'group-local-branches' : `group-local-branches-${path.basename(repo)}`,
+      label: cache.length > 1 ? `Local branches — ${path.basename(repo)}` : 'Local branches',
+      icon: 'git-branch',
+      total: hits.length,
+      rows: hits.slice(0, BRANCH_LIMIT).map((b) => branchRow(b, { active: false, repo })),
+    };
+  });
 }
 
 function row(
@@ -301,8 +353,10 @@ function statusIcon(name: string, sample: TicketSummary): string {
   return 'circle-large-outline';
 }
 
-function scanWorktrees(repos: string[]): { key: string; summary: string; path: string }[] {
-  const found: { key: string; summary: string; path: string }[] = [];
+type ScannedWorktree = { key: string; summary: string; path: string; branch?: string };
+
+function scanWorktrees(repos: string[]): ScannedWorktree[] {
+  const found: ScannedWorktree[] = [];
   for (const repo of repos) {
     const dir = path.join(path.dirname(repo), `${path.basename(repo)}.worktrees`);
     if (!fs.existsSync(dir)) continue;
@@ -311,13 +365,35 @@ function scanWorktrees(repos: string[]): { key: string; summary: string; path: s
       if (!fs.existsSync(stateFile)) continue;
       try {
         const s = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-        found.push({ key: s.key, summary: s.summary ?? '', path: path.join(dir, name) });
+        // A branch worktree has no ticket key; its branch name takes that place,
+        // so every command that looks a worktree up by key keeps working.
+        found.push({
+          key: s.key ?? s.branch,
+          summary: s.summary ?? '',
+          path: path.join(dir, name),
+          branch: s.key ? undefined : s.branch,
+        });
       } catch {
         /* corrupt state file — skip */
       }
     }
   }
   return found;
+}
+
+// Branches you can still check out — git refuses one that is already open in the
+// main window or in another worktree, so offering it would only produce an error.
+async function scanBranches(repos: string[]): Promise<{ repo: string; branches: string[] }[]> {
+  const out: { repo: string; branches: string[] }[] = [];
+  for (const repo of repos) {
+    try {
+      const taken = new Set(await checkedOutBranches(repo));
+      out.push({ repo, branches: (await localBranches(repo)).filter((b) => !taken.has(b)) });
+    } catch {
+      /* not a repo any more, or git unavailable — just no branch folder */
+    }
+  }
+  return out;
 }
 
 export async function workspaceRepos(): Promise<string[]> {
