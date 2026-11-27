@@ -14,9 +14,50 @@ export async function git(cwd: string, ...args: string[]): Promise<string> {
   return stdout.trim();
 }
 
+type GitWorktree = { path: string; branch?: string; bare: boolean };
+
+// Every checkout git knows for this repo, the main one first.
+async function listWorktrees(cwd: string): Promise<GitWorktree[]> {
+  const out = await git(cwd, 'worktree', 'list', '--porcelain');
+  return out
+    .split(/\n\s*\n/)
+    .map((block) => {
+      const lines = block.split('\n').map((l) => l.trim());
+      const at = lines.find((l) => l.startsWith('worktree '));
+      const ref = lines.find((l) => l.startsWith('branch refs/heads/'));
+      return {
+        path: at ? at.slice('worktree '.length) : '',
+        branch: ref ? ref.slice('branch refs/heads/'.length) : undefined,
+        bare: lines.includes('bare'),
+      };
+    })
+    .filter((w) => w.path);
+}
+
+// The main checkout of the repo this folder belongs to, even when the folder is
+// itself a worktree. Every worktree path is derived from it, so a window opened
+// on a worktree finds the same worktrees as the main window and never nests new
+// ones inside its own folder.
 export async function repoRoot(folder: string): Promise<string | undefined> {
   try {
+    const main = (await listWorktrees(folder))[0];
+    if (main && !main.bare) return main.path;
     return await git(folder, 'rev-parse', '--show-toplevel');
+  } catch {
+    return undefined;
+  }
+}
+
+// Where git already has `branch` checked out, asked of git rather than guessed
+// from a folder name: a worktree made by hand, or by an older version from
+// inside another worktree, sits where worktreePathFor would never look. The main
+// checkout is left out — it is not a worktree to open in a window of its own.
+export async function worktreeForBranch(repo: string, branch: string): Promise<string | undefined> {
+  try {
+    const found = (await listWorktrees(repo))
+      .slice(1)
+      .find((w) => w.branch === branch && fs.existsSync(w.path));
+    return found?.path;
   } catch {
     return undefined;
   }
@@ -44,12 +85,7 @@ export async function localBranches(cwd: string): Promise<string[]> {
 // Branches git will not check out a second time: the main repo's own branch and
 // anything already sitting in another worktree.
 export async function checkedOutBranches(cwd: string): Promise<string[]> {
-  const out = await git(cwd, 'worktree', 'list', '--porcelain');
-  const prefix = 'branch refs/heads/';
-  return out
-    .split('\n')
-    .filter((l) => l.startsWith(prefix))
-    .map((l) => l.slice(prefix.length).trim());
+  return (await listWorktrees(cwd)).flatMap((w) => (w.branch ? [w.branch] : []));
 }
 
 export async function remoteBranches(cwd: string): Promise<string[]> {

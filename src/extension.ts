@@ -269,7 +269,7 @@ async function openBranch(panel: TicketPanel, item?: TicketRef) {
     if (!branch) return;
   }
 
-  const wtPath = wt.worktreePathFor(repo, branch);
+  const wtPath = (await wt.worktreeForBranch(repo, branch)) ?? wt.worktreePathFor(repo, branch);
   if (fs.existsSync(wtPath)) {
     const on = await wt.currentBranch(wtPath).catch(() => undefined);
     // The worktree is already there: show it.
@@ -370,7 +370,9 @@ async function spinUp(jira: JiraClient, panel: TicketPanel, item?: TicketRef) {
   if (!repo) return;
 
   // Re-click: worktree already exists → stamp a new start request and (re)open its window.
-  const existing = wt.worktreePathFor(repo, key);
+  // Git is asked first, so one made somewhere else is found too.
+  const existing =
+    (await wt.worktreeForBranch(repo, key.toLowerCase())) ?? wt.worktreePathFor(repo, key);
   if (fs.existsSync(existing)) {
     stampStartRequest(existing, { key, mainRepo: repo, url: `${jira.siteUrl}/browse/${key}` });
     await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(existing), {
