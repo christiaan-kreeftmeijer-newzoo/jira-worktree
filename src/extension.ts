@@ -404,7 +404,20 @@ async function spinUp(jira: JiraClient, panel: TicketPanel, item?: TicketRef) {
       }
 
       progress.report({ message: 'creating worktree…' });
-      const { path: wtPath, baseBranch } = await wt.createWorktree(repo, key!, base);
+      const { path: wtPath, baseBranch, start } = await wt.createWorktree(repo, key!, base, (b) =>
+        progress.report({ message: `getting the latest ${b} from GitHub…` })
+      );
+      if (start?.source === 'unpushed') {
+        const commits = (n: number) => (n === 1 ? '1 commit' : `${n} commits`);
+        const missing = start.behind
+          ? `. It does not include the ${start.behind === 1 ? 'newer commit' : `${start.behind} newer commits`} on GitHub`
+          : '';
+        warnings.push(
+          `started from your local ${baseBranch}, because it has ${commits(start.ahead)} that ${start.ahead === 1 ? 'is' : 'are'} not on GitHub yet${missing}`
+        );
+      } else if (start?.source === 'offline') {
+        warnings.push(`could not reach GitHub, so it started from your local ${baseBranch}, which may be out of date`);
+      }
       await wt.ensureExcludes(repo, [BRIEF, STATE, wt.PR_NOTES_FILE]);
       if (detail) fs.writeFileSync(path.join(wtPath, BRIEF), briefMarkdown(detail));
       fs.writeFileSync(

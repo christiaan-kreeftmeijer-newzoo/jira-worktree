@@ -167,11 +167,41 @@ export async function branchExists(repo: string, branch: string): Promise<boolea
   }
 }
 
+// What a new branch actually starts from when you pick `base`. Fetches it first,
+// then takes GitHub's copy unless the local one has commits GitHub lacks: those
+// would be lost, so the local copy wins and the caller says so. Never touches the
+// local branch itself, which may be checked out where other work is going on.
+export type StartPoint =
+  | { ref: string; source: 'remote' | 'local' }
+  | { ref: string; source: 'unpushed'; ahead: number; behind: number }
+  | { ref: string; source: 'offline' };
+
+export async function freshStartPoint(repo: string, base: string): Promise<StartPoint> {
+  const remote = `origin/${base}`;
+  try {
+    await git(repo, 'fetch', 'origin', base);
+  } catch {
+    // Unreachable, or never pushed. Only the first is worth a word.
+    try {
+      await git(repo, 'rev-parse', '--verify', `refs/remotes/${remote}`);
+      return { ref: base, source: 'offline' };
+    } catch {
+      return { ref: base, source: 'local' };
+    }
+  }
+  const [ahead, behind] = (await git(repo, 'rev-list', '--left-right', '--count', `${base}...${remote}`))
+    .split(/\s+/)
+    .map((n) => parseInt(n, 10));
+  if (ahead > 0) return { ref: base, source: 'unpushed', ahead, behind };
+  return { ref: remote, source: 'remote' };
+}
+
 export async function createWorktree(
   repo: string,
   key: string,
-  base?: string
-): Promise<{ path: string; created: boolean; baseBranch?: string }> {
+  base?: string,
+  onFetch?: (base: string) => void
+): Promise<{ path: string; created: boolean; baseBranch?: string; start?: StartPoint }> {
   const wtPath = worktreePathFor(repo, key);
   if (fs.existsSync(wtPath)) return { path: wtPath, created: false };
   fs.mkdirSync(path.dirname(wtPath), { recursive: true });
@@ -190,8 +220,16 @@ export async function createWorktree(
   // checkout has open when nothing was picked. Remember it either way, so Create
   // PR can default its base to it.
   const baseBranch = base ?? (await currentBranch(repo));
-  await git(repo, 'worktree', 'add', '-b', branch, wtPath, baseBranch ?? 'HEAD');
-  return { path: wtPath, created: true, baseBranch };
+  if (!baseBranch) {
+    await git(repo, 'worktree', 'add', '-b', branch, wtPath, 'HEAD');
+    return { path: wtPath, created: true };
+  }
+  onFetch?.(baseBranch);
+  const start = await freshStartPoint(repo, baseBranch);
+  // --no-track: starting from origin/<base> would otherwise make the new branch
+  // pull from, and offer to sync with, the base branch instead of its own.
+  await git(repo, 'worktree', 'add', '--no-track', '-b', branch, wtPath, start.ref);
+  return { path: wtPath, created: true, baseBranch, start };
 }
 
 // A worktree for a branch that already exists — no new branch, no ticket. The

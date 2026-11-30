@@ -2,7 +2,7 @@
   "name": "jira-worktree",
   "displayName": "Jira Worktree",
   "description": "Click a Jira ticket → git worktree in a new VS Code window with Claude briefed on the ticket.",
-  "version": "0.26.0",
+  "version": "0.27.0",
   "publisher": "newzoo",
   "icon": "media/icon.png",
   "private": true,
